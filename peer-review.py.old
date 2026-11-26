@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""
+peer_review_setup.py
+────────────────────
+Catalogues student submissions downloaded from Canvas, renames them to
+sequential numbers, and assigns each student a peer-review number.
+
+Expected filename pattern (Canvas bulk-download format):
+    <loginid>_<student_canvas_id>_<submission_id>_<title>.<ext>
+    e.g. edwardsschuyler_9200147_156573529_Book review of 1984-HIST 101.pdf
+
+Usage:
+    python peer_review_setup.py --dir ./submissions --course 2500391
+
+Requirements:
+    pip install requests python-dotenv
+
+Configuration:
+    Set CANVAS_API_TOKEN in a .env file (same directory as this script)
+    or as an environment variable.
+    Set CANVAS_BASE_URL if your institution uses a custom domain
+    (default: https://sdccd.instructure.com).
+"""
+
+import argparse
+import csv
+import os
+import random
+import re
+import sys
+from pathlib import Path
+
+import requests
+from dotenv import load_dotenv
+
+# ── Config ─────────────────────────────────────────────────────────────────
+
+load_dotenv()
+
+CANVAS_BASE_URL = os.getenv("CANVAS_BASE_URL", "https://sdccd.instructure.com")
+CANVAS_API_TOKEN = os.getenv("CANVAS_API_TOKEN", "")
+
+print(f"TOKEN loaded: {repr(CANVAS_API_TOKEN)}")
+print(f"BASE loaded:  {repr(CANVAS_BASE_URL)}")
+
+# Matches: anything_CANVASID_SUBMISSIONID_title.ext
+FILENAME_RE = re.compile(
+    r"^(?P<login>.+?)_(?P<canvas_id>\d+)_(?P<submission_id>\d+)_(?P<title>.+?)(?P<ext>\.(pdf|docx))$",
+    re.IGNORECASE,
+)
+
+
+# ── Canvas API ──────────────────────────────────────────────────────────────
+
+def build_name_lookup(course_id: str) -> dict[str, tuple[str, str]]:
+    lookup = {}
+    url = f"{CANVAS_BASE_URL}/api/v1/courses/{course_id}/students"
+    params = {"per_page": 100}
+
+    while url:
+        resp = requests.get(url, headers=canvas_headers(), params=params, timeout=10)
+        if resp.status_code != 200:
+            sys.exit(f"ERROR: Could not fetch students (HTTP {resp.status_code})\n{resp.text}")
+
+        for user in resp.json():
+            uid  = str(user.get("id", ""))
+            name = user.get("sortable_name") or user.get("name", "")
+            parts = [p.strip() for p in name.split(",", 1)]
+            last  = parts[0] if parts else "Unknown"
+            first = parts[1] if len(parts) > 1 else ""
+            lookup[uid] = (first, last)
+
+        url = None
+        params = {}
+        for part in resp.headers.get("Link", "").split(","):
+            if 'rel="next"' in part:
+                url = part.split(";")[0].strip().strip("<>")
+
+    print(f"  Fetched {len(lookup)} student(s) from Canvas.\n")
+    return lookup
+
+def canvas_headers() -> dict:
+    if not CANVAS_API_TOKEN:
+        sys.exit(
+            "ERROR: CANVAS_API_TOKEN is not set.\n"
+            "Add it to a .env file or export it as an environment variable."
+        )
+    return {"Authorization": f"Bearer {CANVAS_API_TOKEN}"}
+
+
+def get_student_name(canvas_id: str, course_id: str) -> tuple[str, str]:
+    """
+    Returns (first_name, last_name) for a Canvas user.
+    Tries the course enrollment endpoint first; falls back to /users/:id.
+    """
+    # Try course-scoped lookup (more reliable for student accounts)
+    url = f"{CANVAS_BASE_URL}/api/v1/courses/{course_id}/users/{canvas_id}"
+    resp = requests.get(url, headers=canvas_headers(), timeout=10)
+
+    if resp.status_code == 200:
+        data = resp.json()
+        name = data.get("sortable_name") or data.get("name", "Unknown Student")
+        parts = [p.strip() for p in name.split(",", 1)]
+        last = parts[0] if parts else "Unknown"
+        first = parts[1] if len(parts) > 1 else ""
+        return first, last
+
+    # Fallback: global user endpoint
+    url = f"{CANVAS_BASE_URL}/api/v1/users/{canvas_id}"
+    resp = requests.get(url, headers=canvas_headers(), timeout=10)
+    if resp.status_code == 200:
+        data = resp.json()
+        name = data.get("sortable_name") or data.get("name", "Unknown Student")
+        parts = [p.strip() for p in name.split(",", 1)]
+        last = parts[0] if parts else "Unknown"
+        first = parts[1] if len(parts) > 1 else ""
+        return first, last
+
+    print(f"  WARNING: Could not fetch name for Canvas ID {canvas_id} "
+          f"(HTTP {resp.status_code}) — using login ID as fallback.")
+    return "", canvas_id
+
+
+# ── Peer-review derangement ─────────────────────────────────────────────────
+
+def make_derangement(numbers: list[int]) -> list[int]:
+    """
+    Returns a shuffled list where no element stays in its original position
+    (a derangement), so no student is assigned their own submission.
+    Works even for n=2 by simply swapping.
+    """
+    if len(numbers) < 2:
+        sys.exit("ERROR: Need at least 2 submissions to assign peer reviews.")
+
+    assigned = numbers[:]
+    max_attempts = 1000
+    for _ in range(max_attempts):
+        random.shuffle(assigned)
+        if all(assigned[i] != numbers[i] for i in range(len(numbers))):
+            return assigned
+
+    # Fallback: guaranteed derangement via cyclic shift by 1
+    return numbers[1:] + numbers[:1]
+
+
+def write_canvas_html(records: list[dict], output_dir: Path, course_id: str):
+    """Generates a Canvas-ready HTML file with the peer review assignment table."""
+    lookup = {r["number"]: r for r in records}
+
+    rows = ""
+    for rec in sorted(records, key=lambda r: (r["last_name"], r["first_name"])):
+        reviewer = lookup[rec["review_number"]]
+        rows += f"""
+        <tr>
+            <td style="padding:10px 16px; border-bottom:1px solid #e2e8f0; font-weight:600; color:#1e3a5f;">
+                {rec['last_name']}, {rec['first_name']}
+            </td>
+            <td style="padding:10px 16px; border-bottom:1px solid #e2e8f0; text-align:center;">
+                <span style="background:#1e3a5f; color:#f0c040; font-weight:700; font-size:1.1em;
+                             padding:4px 14px; border-radius:20px; letter-spacing:0.05em;">
+                    #{rec['review_number']}
+                </span>
+            </td>
+        </tr>"""
+
+    html = f"""<div style="font-family: Georgia, serif; max-width: 700px; margin: 0 auto;">
+
+  <!-- Header -->
+  <div style="background: linear-gradient(135deg, #1e3a5f 0%, #2d6a9f 60%, #10b981 100%);
+              padding: 28px 32px; border-radius: 12px 12px 0 0; color: #fff;">
+    <h2 style="margin:0 0 6px 0; font-size:1.5em; letter-spacing:0.03em;">
+      📋 Peer Review Assignments
+    </h2>
+    <p style="margin:0; opacity:0.85; font-size:0.95em;">
+      Find your name below and note your assigned review file number.
+      Submission files are available in the course files area.
+    </p>
+  </div>
+
+  <!-- Callout box -->
+  <div style="background:#fdf8e1; border-left:5px solid #f0c040; border-radius:0 0 0 0;
+              padding:14px 20px; margin:0;">
+    <strong style="color:#1e3a5f;">📌 Instructions:</strong>
+    <span style="color:#333;"> Download the file matching your assigned number, read it carefully,
+    and submit your peer review by the due date.</span>
+  </div>
+
+  <!-- Table -->
+  <table style="width:100%; border-collapse:collapse; background:#fff;
+                border-radius:0 0 12px 12px; overflow:hidden;
+                box-shadow:0 4px 16px rgba(0,0,0,0.08);">
+    <thead>
+      <tr style="background:#1e3a5f;">
+        <th style="padding:12px 16px; text-align:left; color:#f0c040;
+                   font-family:Georgia,serif; letter-spacing:0.05em;">Student</th>
+        <th style="padding:12px 16px; text-align:center; color:#f0c040;
+                   font-family:Georgia,serif; letter-spacing:0.05em;">Review File #</th>
+      </tr>
+    </thead>
+    <tbody>{rows}
+    </tbody>
+  </table>
+
+</div>"""
+
+    out_path = output_dir / "peer_review_canvas.html"
+    out_path.write_text(html, encoding="utf-8")
+    print(f"\nCanvas HTML written to: {out_path}")
+
+# ── Main ────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Catalogue, number, rename submissions and assign peer reviews."
+    )
+    parser.add_argument(
+        "--dir", required=True,
+        help="Path to the folder containing student submissions."
+    )
+    parser.add_argument(
+        "--course", required=True,
+        help="Canvas course ID (e.g. 2500391 for HIST 101)."
+    )
+    parser.add_argument(
+        "--seed", type=int, default=None,
+        help="Optional random seed for reproducible peer-review assignments."
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="Preview all actions without renaming any files."
+    )
+    args = parser.parse_args()
+
+    if args.seed is not None:
+        random.seed(args.seed)
+
+    submissions_dir = Path(args.dir).resolve()
+    if not submissions_dir.is_dir():
+        sys.exit(f"ERROR: '{submissions_dir}' is not a valid directory.")
+
+    # ── 1. Collect matching files ──────────────────────────────────────────
+    files = sorted(
+        [f for f in submissions_dir.iterdir()
+         if f.is_file() and FILENAME_RE.match(f.name)],
+        key=lambda f: f.name.lower(),
+    )
+
+    if not files:
+        sys.exit(
+            f"No matching submission files found in '{submissions_dir}'.\n"
+            "Expected pattern: <login>_<canvas_id>_<submission_id>_<title>.pdf/.docx"
+        )
+
+    print(f"\nFound {len(files)} submission(s) in: {submissions_dir}\n")
+
+     # ── 2. Build name lookup from enrollments, then parse files ───────────
+    print("Fetching students from Canvas...")
+    name_lookup = build_name_lookup(args.course)
+
+    records = []
+    for i, filepath in enumerate(files, start=1):
+        m = FILENAME_RE.match(filepath.name)
+        canvas_id = m.group("canvas_id")
+        ext = m.group("ext").lower()
+        title = m.group("title")
+
+        first, last = name_lookup.get(canvas_id, ("", f"[ID {canvas_id} not found]"))
+        print(f"  [{i:>3}] {last}, {first}  (Canvas ID {canvas_id})")
+
+        records.append({
+            "number":          i,
+            "canvas_id":       canvas_id,
+            "first_name":      first,
+            "last_name":       last,
+            "original_file":   filepath.name,
+            "new_filename":    f"{i}{ext}",
+            "ext":             ext,
+            "filepath":        filepath,
+            "title":           title,
+        })
+
+    # ── 3. Assign peer reviews (derangement) ───────────────────────────────
+    numbers = [r["number"] for r in records]
+    assigned = make_derangement(numbers)
+    for rec, review_num in zip(records, assigned):
+        rec["review_number"] = review_num
+
+    # ── 4. Rename files ────────────────────────────────────────────────────
+    print()
+    if args.dry_run:
+        print("DRY RUN — no files will be renamed.\n")
+    else:
+        print("Renaming files…")
+
+    renamed_ok = 0
+    for rec in records:
+        src = rec["filepath"]
+        dst = submissions_dir / rec["new_filename"]
+        if args.dry_run:
+            print(f"  {src.name}  →  {rec['new_filename']}")
+        else:
+            src.rename(dst)
+            print(f"  ✓  {src.name}  →  {rec['new_filename']}")
+            renamed_ok += 1
+
+    # ── 5. Write catalogue CSV ─────────────────────────────────────────────
+    csv_path = submissions_dir / "submission_catalogue.csv"
+    fieldnames = [
+        "number", "last_name", "first_name", "canvas_id",
+        "original_file", "new_filename", "title",
+        "review_number", "review_last_name", "review_first_name",
+    ]
+
+    # Build a lookup: number → record
+    lookup = {r["number"]: r for r in records}
+
+    if not args.dry_run:
+        with open(csv_path, "w", newline="", encoding="utf-8") as csvfile:
+            writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+            writer.writeheader()
+            for rec in records:
+                reviewer = lookup[rec["review_number"]]
+                writer.writerow({
+                    "number":             rec["number"],
+                    "last_name":          rec["last_name"],
+                    "first_name":         rec["first_name"],
+                    "canvas_id":          rec["canvas_id"],
+                    "original_file":      rec["original_file"],
+                    "new_filename":       rec["new_filename"],
+                    "title":              rec["title"],
+                    "review_number":      rec["review_number"],
+                    "review_last_name":   reviewer["last_name"],
+                    "review_first_name":  reviewer["first_name"],
+                })
+        print(f"\nCatalogue written to: {csv_path}")
+
+    # ── 6. Print peer-review summary ───────────────────────────────────────
+    print("\n── Peer Review Assignments ─────────────────────────────────────────")
+    print(f"  {'#':>3}  {'Student':<30}  →  {'Reviews #':>9}  {'Reviewer':<30}")
+    print(f"  {'─'*3}  {'─'*30}     {'─'*9}  {'─'*30}")
+    for rec in records:
+        reviewer = lookup[rec["review_number"]]
+        student_name  = f"{rec['last_name']}, {rec['first_name']}"
+        reviewer_name = f"{reviewer['last_name']}, {reviewer['first_name']}"
+        print(
+            f"  {rec['number']:>3}  {student_name:<30}  →  "
+            f"#{rec['review_number']:>3} ({reviewer_name})"
+        )
+
+    if not args.dry_run:
+        print(f"\n✓ Renamed {renamed_ok}/{len(records)} files.")
+        write_canvas_html(records, submissions_dir, args.course)
+    print()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,25 @@
+import os, requests
+from dotenv import load_dotenv
+
+load_dotenv()
+TOKEN = os.getenv("CANVAS_API_TOKEN")
+BASE  = os.getenv("CANVAS_BASE_URL", "https://sdccd.instructure.com")
+COURSE = "2500391"
+HEADERS = {"Authorization": f"Bearer {TOKEN}"}
+
+endpoints = [
+    f"/api/v1/courses/{COURSE}",
+    f"/api/v1/courses/{COURSE}/students",
+    f"/api/v1/courses/{COURSE}/enrollments?type[]=StudentEnrollment&per_page=5",
+    f"/api/v1/courses/{COURSE}/assignments?per_page=5",
+    "/api/v1/users/self",
+]
+
+for path in endpoints:
+    r = requests.get(BASE + path, headers=HEADERS)
+    print(f"{r.status_code}  {path}")
+    if r.status_code == 200:
+        import json
+        data = r.json()
+        preview = json.dumps(data[0] if isinstance(data, list) else data, indent=2)[:200]
+        print(f"       {preview}\n")
